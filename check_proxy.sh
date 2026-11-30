@@ -1,581 +1,727 @@
 #!/usr/bin/env bash
-# 局域网代理批量巡检与测速脚本（兼容 Ubuntu 18-24 / CentOS 7-9）
+# ==============================================================================
+# check_proxy.sh - 局域网代理节点巡检
+#
+# 功能:
+#   - 批量探测代理出口 IP / 国家（jq -> python3 -> 正则 三级解析）
+#   - 精确区分 (代理不通) / (超时) / (接口限流) / (接口异常:xxx) / (响应异常)
+#   - 延迟多源顺序回退；上下行带宽串行测速（单次限时默认 10s）
+#   - UTF-8 中英文混排终端表格对齐
+#
+# 目标环境: Ubuntu 18.04-24.04 / CentOS 7-9（Bash 4.2+，curl 7.29+）
+# 需求文档: docs/check_proxy_PRD.md
+#
+# 退出码: 0 执行完成；2 参数或配置错误
+# ==============================================================================
 
-set -u
-
-DEFAULT_TARGETS="10.0.204.31-44"
-DEFAULT_PORT="7892"
-DEFAULT_PROTO="http"
-DEFAULT_SPEED_TIMEOUT="10"
+# ---------------------------------------------------------------------------
+# 默认参数（可被命令行选项或环境变量覆盖）
+# ---------------------------------------------------------------------------
+TARGETS_SPEC=""
+PORT="7892"
+PROTO="http"
+TIMEOUT="10"
+SKIP_SPEED=0
 
 URL="${URL:-https://ipinfo.io/json}"
-LATENCY_URL="${LATENCY_URL:-https://www.gstatic.com/generate_204}"
+URL_FALLBACK="${URL_FALLBACK-https://ipwho.is/}"
+FALLBACK_IP_FIELD="${FALLBACK_IP_FIELD:-ip}"
+FALLBACK_COUNTRY_FIELD="${FALLBACK_COUNTRY_FIELD:-country_code}"
+IP_RETRY="${IP_RETRY:-0}"
+LATENCY_URLS="${LATENCY_URLS:-}"
+LATENCY_URL="${LATENCY_URL:-}"
 DOWN_URL="${DOWN_URL:-https://speed.cloudflare.com/__down?bytes=52428800}"
 UP_URL="${UP_URL:-https://speed.cloudflare.com/__up}"
 IP_TIMEOUT="${IP_TIMEOUT:-10}"
 LATENCY_TIMEOUT="${LATENCY_TIMEOUT:-5}"
 
-TARGETS="$DEFAULT_TARGETS"
-PORT="$DEFAULT_PORT"
-PROTO="$DEFAULT_PROTO"
-SPEED_TIMEOUT="$DEFAULT_SPEED_TIMEOUT"
-SKIP_SPEED=0
+CURL_BIN="curl"
 
-JSON_PARSER=""
+# ---------------------------------------------------------------------------
+# 运行时状态
+# ---------------------------------------------------------------------------
+TARGET_IPS=()
+JSON_PARSER="regex"
+WIDTH_MODE="estimate"
 UTF8_LOCALE=""
-HAS_PYTHON3=0
 
-declare -a TARGET_IPS=()
+NODE_OK=0
+NODE_IP=""
+NODE_COUNTRY="-"
+NODE_STATUS=""
 
+CATEGORY=""
+STATUS_TEXT=""
+MAIN_IP=""
+MAIN_COUNTRY=""
+CURL_EXIT=0
+HTTP_CODE="000"
+HTTP_BODY=""
+
+# 输出列显示宽度
+COL_PROXY=30
+COL_STATUS=19
+COL_COUNTRY=9
+COL_DELAY=9
+COL_DOWN=13
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
 usage() {
-    cat <<'EOF'
+  cat <<'EOF'
 用法:
-  check_proxy.sh [选项]
-  check_proxy.sh [起始IP] [结束IP] [端口]      (兼容旧版 10.0.204.<起始>-<结束>)
+  ./check_proxy.sh [选项]
+  ./check_proxy.sh [起始IP] [结束IP] [端口]        # 兼容旧版（10.0.204.x 网段）
 
 选项:
-  -t, --targets <列表>     目标 IP 或末段范围，英文逗号分隔 (默认: 10.0.204.31-44)
-                           示例: 10.0.204.11,10.0.203.210-221,10.0.8.11
-  -p, --port <端口>        全局代理端口，范围 1-65535 (默认: 7892)
-  -P, --proto <协议>       全局代理协议: http | socks5 | socks5h (默认: http)
-  -T, --timeout <秒>       单次下行/上行带宽测速限时秒数 (默认: 10)
-  -S, --skip-speed         仅检测出口 IP、国家与延迟，跳过上下行带宽测试
-  -h, --help               显示本帮助信息并退出
+  -t, --targets LIST     目标 IP / 范围，英文逗号分隔
+                         支持: 单 IP、同段第四段范围、混合列表
+                         默认: 10.0.204.31-44
+  -p, --port PORT        全局代理端口（1-65535），默认 7892
+  -P, --proto PROTO      全局代理协议: http / socks5 / socks5h，默认 http
+  -T, --timeout SECONDS  单次带宽测试限时（正整数秒），默认 10
+  -S, --skip-speed       仅检测出口 IP / 国家 / 延迟，跳过上下行测速
+  -h, --help             显示本帮助并退出
 
-环境变量覆写:
-  URL                      出口 IP 查询接口 (默认: https://ipinfo.io/json)
-  LATENCY_URL              延迟测试地址 (默认: https://www.gstatic.com/generate_204)
-  DOWN_URL                 下行测速地址 (默认: https://speed.cloudflare.com/__down?bytes=52428800)
-  UP_URL                   上行测速地址 (默认: https://speed.cloudflare.com/__up)
-  IP_TIMEOUT               出口 IP 查询超时秒数 (默认: 10)
-  LATENCY_TIMEOUT          延迟测试超时秒数 (默认: 5)
+目标格式示例:
+  10.0.204.11
+  10.0.203.210-221
+  10.0.204.11,10.0.203.210-221,10.0.8.11
+
+环境变量:
+  URL                    出口 IP 主接口（默认 https://ipinfo.io/json）
+  URL_FALLBACK           出口 IP 备用接口，置空关闭（默认 https://ipwho.is/）
+  FALLBACK_IP_FIELD      备用接口 IP 字段（默认 ip）
+  FALLBACK_COUNTRY_FIELD 备用接口国家字段（默认 country_code）
+  IP_RETRY               IP 查询瞬时异常重试次数 0-3（默认 0，间隔 1s）
+  LATENCY_URLS           延迟源列表，逗号分隔按序回退
+                         （默认 https://cp.cloudflare.com/generate_204,https://www.gstatic.com/generate_204）
+  LATENCY_URL            延迟源单源覆写（与 LATENCY_URLS 同时设置时后者优先）
+  DOWN_URL               下行测速接口（默认 https://speed.cloudflare.com/__down?bytes=52428800）
+  UP_URL                 上行测速接口（默认 https://speed.cloudflare.com/__up）
+  IP_TIMEOUT             出口 IP 查询超时秒数（默认 10）
+  LATENCY_TIMEOUT        单源延迟测试超时秒数（默认 5）
 
 示例:
   ./check_proxy.sh
-  ./check_proxy.sh 31 44 7892
-  ./check_proxy.sh -t "10.0.204.11,10.0.203.210-221,10.0.8.11" -P http -p 7892
-  ./check_proxy.sh -t "10.0.204.11-15" -P socks5h -p 1080 -T 10
-  ./check_proxy.sh -t "10.0.204.11-20" -S
+  ./check_proxy.sh -t "10.0.204.11,10.0.203.210-212" -p 7892
+  ./check_proxy.sh -t "10.0.8.11" -p 1080 -P socks5h -S
+  ./check_proxy.sh 31 35 7892
 EOF
 }
 
-err_exit() {
-    printf '错误: %s\n' "$1" >&2
-    printf '使用 -h 或 --help 查看帮助。\n' >&2
-    exit "${2:-2}"
+die() {
+  printf '错误: %s\n' "$*" >&2
+  exit 2
 }
 
-on_interrupt() {
-    printf '\n已中断检测。\n' >&2
-    exit 130
+require_value() {
+  local name="$1"
+  if (( $# < 2 )) || [[ "$2" == -* ]]; then
+    die "选项 ${name} 缺少参数值"
+  fi
 }
 
-trap on_interrupt INT TERM
-
-is_uint() {
-    [[ "$1" =~ ^[0-9]+$ ]]
+validate_port() {
+  local value="$1"
+  [[ "$value" =~ ^[0-9]{1,5}$ ]] || return 1
+  (( 10#$value >= 1 && 10#$value <= 65535 )) || return 1
+  PORT=$((10#$value))
 }
 
-validate_octet() {
-    local val="$1"
-    is_uint "$val" || return 1
-    (( 10#$val >= 0 && 10#$val <= 255 ))
+validate_proto() {
+  local value="${1,,}"
+  value="${value%://}"
+  case "$value" in
+    http|socks5|socks5h)
+      PROTO="$value"
+      return 0
+      ;;
+  esac
+  return 1
 }
 
+validate_positive_int() {
+  local value="$1" max_len="$2"
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  (( ${#value} <= max_len )) || return 1
+  (( 10#$value >= 1 ))
+}
+
+validate_ip() {
+  local ip="$1" octet
+  [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  for octet in $ip; do
+    (( 10#$octet <= 255 )) || return 1
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 命令行解析（含旧版位置参数兼容）
+# ---------------------------------------------------------------------------
 parse_args() {
-    local used_opt_targets=0
-    local used_opt_port=0
-    local -a pos_args=()
+  local -a positional=()
+  local targets_set=0 port_set=0
 
-    while (( $# > 0 )); do
-        case "$1" in
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            -S|--skip-speed)
-                SKIP_SPEED=1
-                shift
-                ;;
-            -t|--targets)
-                (( $# >= 2 )) || err_exit "选项 $1 缺少参数值"
-                TARGETS="$2"
-                used_opt_targets=1
-                shift 2
-                ;;
-            --targets=*)
-                TARGETS="${1#*=}"
-                used_opt_targets=1
-                shift
-                ;;
-            -p|--port)
-                (( $# >= 2 )) || err_exit "选项 $1 缺少参数值"
-                PORT="$2"
-                used_opt_port=1
-                shift 2
-                ;;
-            --port=*)
-                PORT="${1#*=}"
-                used_opt_port=1
-                shift
-                ;;
-            -P|--proto)
-                (( $# >= 2 )) || err_exit "选项 $1 缺少参数值"
-                PROTO="$2"
-                shift 2
-                ;;
-            --proto=*)
-                PROTO="${1#*=}"
-                shift
-                ;;
-            -T|--timeout)
-                (( $# >= 2 )) || err_exit "选项 $1 缺少参数值"
-                SPEED_TIMEOUT="$2"
-                shift 2
-                ;;
-            --timeout=*)
-                SPEED_TIMEOUT="${1#*=}"
-                shift
-                ;;
-            --)
-                shift
-                while (( $# > 0 )); do
-                    pos_args+=("$1")
-                    shift
-                done
-                ;;
-            -*)
-                err_exit "未知选项: $1"
-                ;;
-            *)
-                pos_args+=("$1")
-                shift
-                ;;
-        esac
-    done
-
-    if (( ${#pos_args[@]} > 0 )); then
-        if (( used_opt_targets == 1 || used_opt_port == 1 )); then
-            err_exit "不能同时混用旧版位置参数与 -t/--targets 或 -p/--port"
-        fi
-        if (( ${#pos_args[@]} > 3 )); then
-            err_exit "位置参数过多，最多支持 [起始IP] [结束IP] [端口]"
-        fi
-
-        local start_octet="${pos_args[0]}"
-        local end_octet="${pos_args[1]:-$start_octet}"
-        local pos_port="${pos_args[2]:-$DEFAULT_PORT}"
-
-        validate_octet "$start_octet" || err_exit "起始 IP 段无效: '$start_octet' (需为 0-255 整数)"
-        validate_octet "$end_octet" || err_exit "结束 IP 段无效: '$end_octet' (需为 0-255 整数)"
-        (( 10#$start_octet <= 10#$end_octet )) || err_exit "起始 IP 段 ($start_octet) 不能大于结束 IP 段 ($end_octet)"
-
-        TARGETS="10.0.204.$((10#$start_octet))-$((10#$end_octet))"
-        PORT="$pos_port"
-    fi
-
-    PROTO="${PROTO,,}"
-    PROTO="${PROTO%://}"
-    case "$PROTO" in
-        http|socks5|socks5h) ;;
-        *) err_exit "不支持的协议: '$PROTO' (仅支持 http、socks5、socks5h)" ;;
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -t|--targets)
+        require_value "$@"
+        TARGETS_SPEC="$2"
+        targets_set=1
+        shift 2
+        ;;
+      -p|--port)
+        require_value "$@"
+        PORT="$2"
+        port_set=1
+        shift 2
+        ;;
+      -P|--proto)
+        require_value "$@"
+        PROTO="$2"
+        shift 2
+        ;;
+      -T|--timeout)
+        require_value "$@"
+        TIMEOUT="$2"
+        shift 2
+        ;;
+      -S|--skip-speed)
+        SKIP_SPEED=1
+        shift
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          positional+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        die "未知选项: $1"
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
     esac
+  done
 
-    is_uint "$PORT" || err_exit "端口号无效: '$PORT' (需为 1-65535 整数)"
-    (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || err_exit "端口号超出范围: '$PORT' (需为 1-65535)"
-    PORT="$((10#$PORT))"
-
-    is_uint "$SPEED_TIMEOUT" || err_exit "测速超时时间无效: '$SPEED_TIMEOUT' (需为正整数)"
-    (( 10#$SPEED_TIMEOUT >= 1 )) || err_exit "测速超时时间必须 >= 1 秒"
-    SPEED_TIMEOUT="$((10#$SPEED_TIMEOUT))"
-
-    is_uint "$IP_TIMEOUT" && (( 10#$IP_TIMEOUT >= 1 )) || err_exit "环境变量 IP_TIMEOUT 无效: '$IP_TIMEOUT'"
-    is_uint "$LATENCY_TIMEOUT" && (( 10#$LATENCY_TIMEOUT >= 1 )) || err_exit "环境变量 LATENCY_TIMEOUT 无效: '$LATENCY_TIMEOUT'"
-    IP_TIMEOUT="$((10#$IP_TIMEOUT))"
-    LATENCY_TIMEOUT="$((10#$LATENCY_TIMEOUT))"
-}
-
-trim_ws() {
-    local s="$1"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s"
-}
-
-expand_targets() {
-    local raw_trimmed
-    raw_trimmed="$(trim_ws "$TARGETS")"
-    [[ -n "$raw_trimmed" ]] || err_exit "目标列表不能为空"
-
-    local -A seen_ips=()
-    local -a parts=()
-    local part
-    IFS=',' read -ra parts <<< "$TARGETS"
-
-    # 若以逗号结尾且 split 未产生尾元素，或中间存在空片段均视为非法或显式检查
-    if [[ "$raw_trimmed" == *, ]]; then
-        err_exit "目标列表不能以逗号结尾: '$TARGETS'"
-    fi
-
-    for part in "${parts[@]}"; do
-        part="$(trim_ws "$part")"
-        [[ -n "$part" ]] || err_exit "目标列表存在空片段: '$TARGETS'"
-
-        if [[ "$part" == *"://"* || "$part" == *:* ]]; then
-            err_exit "目标片段 '$part' 不应包含协议或端口，请通过 -P 和 -p 全局指定"
-        fi
-
-        if [[ "$part" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
-            validate_octet "$o1" && validate_octet "$o2" && validate_octet "$o3" && validate_octet "$o4" \
-                || err_exit "无效的 IPv4 地址: '$part'"
-            local ip="$((10#$o1)).$((10#$o2)).$((10#$o3)).$((10#$o4))"
-            if [[ -z "${seen_ips[$ip]+x}" ]]; then
-                seen_ips["$ip"]=1
-                TARGET_IPS+=("$ip")
-            fi
-        elif [[ "$part" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)$ ]]; then
-            local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}"
-            local start_o="${BASH_REMATCH[4]}" end_o="${BASH_REMATCH[5]}"
-            validate_octet "$o1" && validate_octet "$o2" && validate_octet "$o3" \
-                && validate_octet "$start_o" && validate_octet "$end_o" \
-                || err_exit "无效的 IPv4 范围表达式: '$part'"
-            (( 10#$start_o <= 10#$end_o )) || err_exit "IP 范围起始段大于结束段: '$part'"
-
-            local prefix="$((10#$o1)).$((10#$o2)).$((10#$o3))"
-            local last ip
-            for (( last = 10#$start_o; last <= 10#$end_o; last++ )); do
-                ip="${prefix}.${last}"
-                if [[ -z "${seen_ips[$ip]+x}" ]]; then
-                    seen_ips["$ip"]=1
-                    TARGET_IPS+=("$ip")
-                fi
-            done
-        else
-            err_exit "无效的目标 IP 或范围表达式: '$part'"
-        fi
+  if (( ${#positional[@]} > 0 )); then
+    (( ${#positional[@]} <= 3 )) || die "位置参数最多 3 个: [起始IP] [结束IP] [端口]"
+    local value
+    for value in "${positional[@]}"; do
+      [[ "$value" =~ ^[0-9]+$ ]] || die "位置参数必须为纯数字: ${value}"
     done
+    if (( targets_set == 1 || port_set == 1 )); then
+      die "位置参数不能与 -t/--targets 或 -p/--port 混用"
+    fi
+    TARGETS_SPEC="10.0.204.${positional[0]}-${positional[1]:-44}"
+    if (( ${#positional[@]} >= 3 )); then
+      PORT="${positional[2]}"
+    fi
+  fi
 
-    (( ${#TARGET_IPS[@]} > 0 )) || err_exit "未解析出有效目标 IP"
-}
+  if (( targets_set == 0 )) && (( ${#positional[@]} == 0 )); then
+    TARGETS_SPEC="10.0.204.31-44"
+  fi
 
-detect_runtime_tools() {
-    if command -v jq >/dev/null 2>&1; then
-        JSON_PARSER="jq"
-    elif command -v python3 >/dev/null 2>&1; then
-        JSON_PARSER="python3"
+  validate_port "$PORT" || die "端口必须为 1-65535 的整数: ${PORT}"
+  validate_proto "$PROTO" || die "协议仅支持 http / socks5 / socks5h: ${PROTO}"
+  validate_positive_int "$TIMEOUT" 6 || die "选项 -T/--timeout 必须为正整数秒: ${TIMEOUT}"
+  TIMEOUT=$((10#$TIMEOUT))
+
+  if ! [[ "$IP_RETRY" =~ ^[0-9]+$ ]] || (( 10#$IP_RETRY > 3 )); then
+    die "环境变量 IP_RETRY 必须为 0-3 的整数: ${IP_RETRY}"
+  fi
+  IP_RETRY=$((10#$IP_RETRY))
+
+  validate_positive_int "$IP_TIMEOUT" 6 || die "环境变量 IP_TIMEOUT 必须为正整数秒: ${IP_TIMEOUT}"
+  IP_TIMEOUT=$((10#$IP_TIMEOUT))
+
+  validate_positive_int "$LATENCY_TIMEOUT" 6 || die "环境变量 LATENCY_TIMEOUT 必须为正整数秒: ${LATENCY_TIMEOUT}"
+  LATENCY_TIMEOUT=$((10#$LATENCY_TIMEOUT))
+
+  [[ -n "$URL" ]] || die "环境变量 URL 不能为空"
+  if (( SKIP_SPEED == 0 )); then
+    [[ -n "$DOWN_URL" ]] || die "环境变量 DOWN_URL 不能为空"
+    [[ -n "$UP_URL" ]] || die "环境变量 UP_URL 不能为空"
+  fi
+
+  if [[ -z "$LATENCY_URLS" ]]; then
+    if [[ -n "$LATENCY_URL" ]]; then
+      LATENCY_URLS="$LATENCY_URL"
     else
-        JSON_PARSER="regex"
+      LATENCY_URLS="https://cp.cloudflare.com/generate_204,https://www.gstatic.com/generate_204"
     fi
-
-    if command -v python3 >/dev/null 2>&1; then
-        HAS_PYTHON3=1
-    fi
-
-    # 探测可用的 UTF-8 locale 以保证 wc -L 在 LANG=C 下也能准确计算显示列宽
-    local loc
-    for loc in "${LC_ALL:-}" "${LANG:-}" "C.UTF-8" "C.utf8" "en_US.UTF-8" "en_US.utf8" "zh_CN.UTF-8" "zh_CN.utf8"; do
-        [[ -n "$loc" ]] || continue
-        if [[ "${loc,,}" == *utf-8* || "${loc,,}" == *utf8* ]]; then
-            if LC_ALL="$loc" locale charmap 2>/dev/null | grep -qiE '^utf-?8$'; then
-                UTF8_LOCALE="$loc"
-                break
-            fi
-        fi
-    done
+  fi
 }
 
-extract_json_field() {
-    local json_body="$1"
-    local field="$2"
+# ---------------------------------------------------------------------------
+# 目标展开：IP、第四段范围、混合列表，保持顺序并去重
+# ---------------------------------------------------------------------------
+add_target() {
+  local ip="$1" existing
+  for existing in "${TARGET_IPS[@]}"; do
+    [[ "$existing" == "$ip" ]] && return 0
+  done
+  TARGET_IPS+=("$ip")
+}
 
-    case "$JSON_PARSER" in
-        jq)
-            printf '%s' "$json_body" | jq -r --arg k "$field" '
-                if type == "object" and (.[$k] | type) == "string" then .[$k] else empty end
-            ' 2>/dev/null
+build_targets() {
+  local spec="$1" raw item a b prefix start end i
+  local -a items
+  TARGET_IPS=()
+
+  IFS=',' read -r -a items <<< "$spec"
+
+  for raw in "${items[@]}"; do
+    item="${raw//[[:space:]]/}"
+    [[ -z "$item" ]] && continue
+
+    case "$item" in
+      *-*)
+        a="${item%%-*}"
+        b="${item#*-}"
+        [[ "$b" == *-* ]] && die "范围表达式非法: ${item}"
+        validate_ip "$a" || die "非法 IP: ${a}"
+        prefix="${a%.*}"
+        case "$b" in
+          *.*)
+            validate_ip "$b" || die "非法 IP: ${b}"
+            [[ "${b%.*}" == "$prefix" ]] || die "仅支持同网段第四段范围: ${item}"
+            end="${b##*.}"
             ;;
-        python3)
-            printf '%s' "$json_body" | python3 -c '
-import json, sys
+          *)
+            [[ "$b" =~ ^[0-9]{1,3}$ ]] || die "非法范围结束值: ${b}"
+            end="$b"
+            ;;
+        esac
+        start="${a##*.}"
+        (( 10#$start <= 10#$end )) || die "范围起始值大于结束值: ${item}"
+        (( 10#$end <= 255 )) || die "IP 段超出 0-255: ${item}"
+        for (( i = 10#$start; i <= 10#$end; i++ )); do
+          add_target "${prefix}.${i}"
+        done
+        ;;
+      *)
+        validate_ip "$item" || die "非法 IP: ${item}"
+        add_target "$item"
+        ;;
+    esac
+  done
+
+  (( ${#TARGET_IPS[@]} >= 1 )) || die "目标列表为空或未解析到有效 IP"
+}
+
+# ---------------------------------------------------------------------------
+# JSON 字段提取：jq -> python3 -> 正则兜底
+# ---------------------------------------------------------------------------
+init_json_parser() {
+  if command -v jq >/dev/null 2>&1; then
+    JSON_PARSER="jq"
+  elif command -v python3 >/dev/null 2>&1; then
+    JSON_PARSER="python3"
+  else
+    JSON_PARSER="regex"
+  fi
+}
+
+extract_field() {
+  local json="$1" field="$2"
+  case "$JSON_PARSER" in
+    jq)
+      printf '%s' "$json" | jq -r --arg f "$field" '.[$f] // empty' 2>/dev/null | tr -d '\r'
+      ;;
+    python3)
+      printf '%s' "$json" | python3 -c '
+import sys, json
 try:
-    data = json.load(sys.stdin)
-    if isinstance(data, dict):
-        val = data.get(sys.argv[1], "")
-        if isinstance(val, str):
-            sys.stdout.write(val)
+    data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+    value = data.get(sys.argv[1], "")
+    if isinstance(value, str):
+        sys.stdout.write(value)
 except Exception:
     pass
-' "$field" 2>/dev/null
-            ;;
-        regex)
-            printf '%s' "$json_body" | tr -d '\r\n' \
-                | grep -o "\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
-                | head -n 1 \
-                | sed 's/.*:[[:space:]]*"\([^"]*\)"$/\1/'
-            ;;
-    esac
+' "$field" | tr -d '\r'
+      ;;
+    *)
+      printf '%s' "$json" \
+        | tr -d '\r\n' \
+        | grep -o "\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
+        | head -n 1 \
+        | sed 's/.*"\([^"]*\)"$/\1/'
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# UTF-8 显示宽度与列对齐
+# ---------------------------------------------------------------------------
+is_utf8_charmap() {
+  case "$1" in
+    *UTF-8*|*utf8*|*UTF8*|*utf-8*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+init_width_mode() {
+  if command -v python3 >/dev/null 2>&1; then
+    WIDTH_MODE="python3"
+    return
+  fi
+
+  local charmap loc
+  charmap=$(locale charmap 2>/dev/null)
+  if is_utf8_charmap "$charmap"; then
+    WIDTH_MODE="wc"
+    UTF8_LOCALE=""
+    return
+  fi
+
+  for loc in C.UTF-8 en_US.UTF-8 zh_CN.UTF-8; do
+    charmap=$(LC_ALL="$loc" locale charmap 2>/dev/null)
+    if is_utf8_charmap "$charmap"; then
+      WIDTH_MODE="wc"
+      UTF8_LOCALE="$loc"
+      return
+    fi
+  done
+
+  WIDTH_MODE="estimate"
 }
 
 display_width() {
-    local text="$1"
-
-    # 纯 ASCII 可打印字符快速路径：显示列宽等于字节长度
-    if [[ -z "${text//[ -~]/}" ]]; then
-        printf '%d' "${#text}"
-        return 0
-    fi
-
-    if (( HAS_PYTHON3 == 1 )); then
-        python3 -c '
+  local text="$1" chars bytes width
+  case "$WIDTH_MODE" in
+    python3)
+      printf '%s' "$text" | python3 -c '
 import sys, unicodedata
-s = sys.argv[1]
-w = sum(2 if unicodedata.east_asian_width(c) in ("F", "W") else 1 for c in s)
-sys.stdout.write(str(w))
-' "$text" 2>/dev/null && return 0
-    fi
-
-    if [[ -n "$UTF8_LOCALE" ]]; then
-        LC_ALL="$UTF8_LOCALE" wc -L <<< "$text" | tr -d '[:space:]'
-        return 0
-    fi
-
-    # 无 UTF-8 locale 且无 python3 时的纯字节规则兜底（UTF-8 中文 3 字节映射为 2 显示列）
-    printf '%s' "$text" | LC_ALL=C awk '
-    {
-        n = length($0)
-        w = 0
-        i = 1
-        while (i <= n) {
-            c = substr($0, i, 1)
-            # 利用八进制或字节比较难以纯 POSIX 获取编码，改由正则匹配 UTF-8 序列长度
-            if (substr($0, i) ~ /^[\000-\177]/) {
-                w += 1; i += 1
-            } else if (substr($0, i) ~ /^[\300-\337][\200-\277]/) {
-                w += 1; i += 2
-            } else if (substr($0, i) ~ /^[\340-\357][\200-\277][\200-\277]/) {
-                w += 2; i += 3
-            } else if (substr($0, i) ~ /^[\360-\367][\200-\277][\200-\277][\200-\277]/) {
-                w += 2; i += 4
-            } else {
-                w += 1; i += 1
-            }
-        }
-        printf "%d", w
-    }'
+data = sys.stdin.buffer.read().decode("utf-8", "replace")
+width = 0
+for ch in data:
+    width += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+sys.stdout.write(str(width))
+'
+      ;;
+    wc)
+      if [[ -n "$UTF8_LOCALE" ]]; then
+        printf '%s' "$text" | LC_ALL="$UTF8_LOCALE" wc -L | tr -d '[:space:]'
+      else
+        printf '%s' "$text" | wc -L | tr -d '[:space:]'
+      fi
+      ;;
+    *)
+      chars=${#text}
+      bytes=$(printf '%s' "$text" | wc -c | tr -d '[:space:]')
+      [[ "$bytes" =~ ^[0-9]+$ ]] || bytes="$chars"
+      width=$(( chars + (bytes - chars) / 2 ))
+      printf '%s' "$width"
+      ;;
+  esac
 }
 
 pad_right() {
-    local text="$1"
-    local target_width="$2"
-    local w pad
-    w="$(display_width "$text")"
-    (( pad = target_width - w ))
+  local text="$1" target="$2" width
+  width=$(display_width "$text")
+  [[ "$width" =~ ^[0-9]+$ ]] || width=${#text}
+  if (( width < target )); then
+    printf '%s%*s' "$text" $((target - width)) ''
+  else
     printf '%s' "$text"
-    if (( pad > 0 )); then
-        printf '%*s' "$pad" ""
-    fi
-}
-
-format_mbps() {
-    local size_bytes="$1"
-    local time_total="$2"
-    local time_base="$3"
-    local fallback_speed="$4"
-
-    awk -v sz="$size_bytes" -v tt="$time_total" -v tb="$time_base" -v sp="$fallback_speed" '
-    BEGIN {
-        xfer = tt - tb
-        if (xfer > 0.05 && sz > 0) {
-            rate = sz / xfer
-        } else {
-            rate = sp + 0
-        }
-        mbps = (rate * 8.0) / 1000000.0
-        if (mbps < 1.0) {
-            printf "%.2f Mbps", mbps
-        } else {
-            printf "%.1f Mbps", mbps
-        }
-    }'
-}
-
-is_positive_num() {
-    awk -v v="$1" 'BEGIN { exit ((v + 0) > 0) ? 0 : 1 }'
-}
-
-query_exit_ip() {
-    local proxy="$1"
-    local marker=$'\n__CURL_HTTP_CODE__:'
-    local raw curl_exit http_code body ip country
-
-    raw=$(curl -s --connect-timeout 5 -m "$IP_TIMEOUT" -x "$proxy" \
-        -w "${marker}%{http_code}" "$URL")
-    curl_exit=$?
-
-    if [[ "$raw" == *"$marker"* ]]; then
-        http_code="${raw##*"$marker"}"
-        body="${raw%"$marker"*}"
-    else
-        http_code="000"
-        body="$raw"
-    fi
-
-    if (( curl_exit == 28 )); then
-        printf '%s|%s|%s\n' "FAIL" "(超时)" "-"
-        return 0
-    fi
-
-    if (( curl_exit == 5 || curl_exit == 7 || curl_exit == 97 )) \
-        || { (( curl_exit == 52 || curl_exit == 56 )) && [[ "$http_code" == "000" ]]; }; then
-        printf '%s|%s|%s\n' "FAIL" "(代理不通)" "-"
-        return 0
-    fi
-
-    if (( curl_exit != 0 )); then
-        printf '%s|%s|%s\n' "FAIL" "(异常:E${curl_exit})" "-"
-        return 0
-    fi
-
-    if [[ "$http_code" == "429" ]]; then
-        printf '%s|%s|%s\n' "FAIL" "(接口限流)" "-"
-        return 0
-    fi
-
-    if [[ "$http_code" != "200" ]]; then
-        printf '%s|%s|%s\n' "FAIL" "(接口异常:${http_code})" "-"
-        return 0
-    fi
-
-    ip="$(extract_json_field "$body" "ip")"
-    country="$(extract_json_field "$body" "country")"
-
-    if [[ -z "$ip" ]]; then
-        printf '%s|%s|%s\n' "FAIL" "(响应异常)" "-"
-        return 0
-    fi
-
-    [[ -n "$country" ]] || country="-"
-    printf '%s|%s|%s\n' "OK" "$ip" "$country"
-}
-
-measure_latency() {
-    local proxy="$1"
-    local metrics curl_exit http_code time_total
-
-    metrics=$(curl -s -o /dev/null --connect-timeout 5 -m "$LATENCY_TIMEOUT" -x "$proxy" \
-        -w '%{http_code}|%{time_total}' "$LATENCY_URL")
-    curl_exit=$?
-
-    IFS='|' read -r http_code time_total <<< "$metrics"
-
-    if (( curl_exit == 0 )) && [[ "$http_code" == "204" || "$http_code" == "200" ]]; then
-        awk -v t="$time_total" 'BEGIN { printf "%.0fms", t * 1000.0 }'
-    elif (( curl_exit == 28 )); then
-        printf '%s' "(超时)"
-    else
-        printf '%s' "-"
-    fi
-}
-
-measure_download() {
-    local proxy="$1"
-    local metrics curl_exit http_code size_dl time_total time_st speed_dl
-
-    metrics=$(curl -s -o /dev/null --connect-timeout 5 -m "$SPEED_TIMEOUT" -x "$proxy" \
-        -w '%{http_code}|%{size_download}|%{time_total}|%{time_starttransfer}|%{speed_download}' \
-        "$DOWN_URL")
-    curl_exit=$?
-
-    IFS='|' read -r http_code size_dl time_total time_st speed_dl <<< "$metrics"
-
-    if (( curl_exit == 0 || curl_exit == 28 )) \
-        && [[ "$http_code" == "200" ]] \
-        && is_positive_num "${size_dl:-0}"; then
-        format_mbps "$size_dl" "$time_total" "$time_st" "$speed_dl"
-    else
-        printf '%s' "-"
-    fi
-}
-
-measure_upload() {
-    local proxy="$1"
-    local metrics curl_exit http_code size_ul time_total time_st speed_ul dummy
-
-    # 10s 截断时 curl 先关闭 stdin，dd 会因 SIGPIPE 返回非零；
-    # 因此把 curl 自身的退出码（PIPESTATUS[1]）随指标一并带回，避免误判。
-    metrics=$(
-        dd if=/dev/zero bs=1M count=20 2>/dev/null \
-            | curl -s -o /dev/null -X POST -H "Expect:" --data-binary @- \
-                --connect-timeout 5 -m "$SPEED_TIMEOUT" -x "$proxy" \
-                -w '|%{http_code}|%{size_upload}|%{time_total}|%{time_starttransfer}|%{speed_upload}' \
-                "$UP_URL"
-        printf '|%s' "${PIPESTATUS[1]}"
-    )
-
-    IFS='|' read -r dummy http_code size_ul time_total time_st speed_ul curl_exit <<< "$metrics"
-
-    if { (( curl_exit == 0 )) && [[ "$http_code" == "200" || "$http_code" == "201" || "$http_code" == "204" ]]; } \
-        || { (( curl_exit == 28 )) && [[ "$http_code" == "000" || "$http_code" == "200" || "$http_code" == "201" || "$http_code" == "204" ]]; }; then
-        if is_positive_num "${size_ul:-0}"; then
-            format_mbps "$size_ul" "$time_total" "$time_st" "$speed_ul"
-            return 0
-        fi
-    fi
-
-    printf '%s' "-"
+  fi
 }
 
 print_row() {
-    local col_proxy="$1"
-    local col_ip="$2"
-    local col_country="$3"
-    local col_delay="$4"
-    local col_down="$5"
-    local col_up="$6"
-
-    pad_right "$col_proxy" 30
-    printf ' => '
-    pad_right "$col_ip" 20
-    printf ' '
-    pad_right "$col_country" 9
-    printf ' '
-    pad_right "$col_delay" 9
-    printf ' '
-    pad_right "$col_down" 12
-    printf ' '
-    printf '%s\n' "$col_up"
+  printf '%s => %s%s%s%s%s\n' \
+    "$(pad_right "$1" "$COL_PROXY")" \
+    "$(pad_right "$2" "$COL_STATUS")" \
+    "$(pad_right "$3" "$COL_COUNTRY")" \
+    "$(pad_right "$4" "$COL_DELAY")" \
+    "$(pad_right "$5" "$COL_DOWN")" \
+    "$6"
 }
 
-main() {
-    parse_args "$@"
-    expand_targets
-    detect_runtime_tools
+print_header() {
+  print_row "PROXY" "IP/STATUS" "COUNTRY" "DELAY" "DOWN" "UP"
+}
 
-    print_row "PROXY" "IP/STATUS" "COUNTRY" "DELAY" "DOWN" "UP"
+# ---------------------------------------------------------------------------
+# 出口 IP 查询与状态分类
+# ---------------------------------------------------------------------------
+run_ip_query() {
+  local proxy="$1" url="$2" out
+  out=$("$CURL_BIN" -s --connect-timeout 5 -m "$IP_TIMEOUT" -x "$proxy" \
+    -w '\n%{http_code}' "$url" 2>/dev/null)
+  CURL_EXIT=$?
+  HTTP_CODE="${out##*$'\n'}"
+  HTTP_BODY="${out%$'\n'*}"
+  [[ "$HTTP_CODE" =~ ^[0-9]{3}$ ]] || HTTP_CODE="000"
+}
 
-    local ip proxy res_state res_ip res_country delay_str down_str up_str
-    for ip in "${TARGET_IPS[@]}"; do
-        proxy="${PROTO}://${ip}:${PORT}"
-        IFS='|' read -r res_state res_ip res_country <<< "$(query_exit_ip "$proxy")"
+classify_main() {
+  CATEGORY="other"
+  STATUS_TEXT=""
+  MAIN_IP=""
+  MAIN_COUNTRY=""
 
-        if [[ "$res_state" == "OK" ]]; then
-            delay_str="$(measure_latency "$proxy")"
-            if (( SKIP_SPEED == 1 )); then
-                down_str="-"
-                up_str="-"
-            else
-                down_str="$(measure_download "$proxy")"
-                up_str="$(measure_upload "$proxy")"
-            fi
+  if (( CURL_EXIT == 0 )); then
+    case "$HTTP_CODE" in
+      200)
+        MAIN_IP=$(extract_field "$HTTP_BODY" "ip")
+        MAIN_COUNTRY=$(extract_field "$HTTP_BODY" "country")
+        if [[ -n "$MAIN_IP" ]]; then
+          CATEGORY="ok"
         else
-            delay_str="-"
-            down_str="-"
-            up_str="-"
+          CATEGORY="parse"
+          STATUS_TEXT="(响应异常)"
         fi
+        ;;
+      429)
+        CATEGORY="limited"
+        STATUS_TEXT="(接口限流)"
+        ;;
+      *)
+        CATEGORY="http"
+        STATUS_TEXT="(接口异常:${HTTP_CODE})"
+        ;;
+    esac
+  elif (( CURL_EXIT == 28 )); then
+    CATEGORY="timeout"
+    STATUS_TEXT="(超时)"
+  elif (( CURL_EXIT == 5 || CURL_EXIT == 7 || CURL_EXIT == 97 )); then
+    CATEGORY="down"
+    STATUS_TEXT="(代理不通)"
+  elif (( CURL_EXIT == 52 || CURL_EXIT == 56 )) && [[ "$HTTP_CODE" == "000" ]]; then
+    CATEGORY="down"
+    STATUS_TEXT="(代理不通)"
+  else
+    CATEGORY="other"
+    STATUS_TEXT="(异常:E${CURL_EXIT})"
+  fi
+}
 
-        print_row "$proxy" "$res_ip" "$res_country" "$delay_str" "$down_str" "$up_str"
-    done
+query_node() {
+  local proxy="$1" attempt=0 fip fcountry
+
+  while :; do
+    run_ip_query "$proxy" "$URL"
+    classify_main
+    if [[ "$CATEGORY" == "other" ]] && (( attempt < IP_RETRY )); then
+      attempt=$((attempt + 1))
+      sleep 1
+      continue
+    fi
+    break
+  done
+
+  if [[ "$CATEGORY" == "limited" || "$CATEGORY" == "http" || "$CATEGORY" == "parse" ]] \
+     && [[ -n "$URL_FALLBACK" ]]; then
+    run_ip_query "$proxy" "$URL_FALLBACK"
+    if (( CURL_EXIT == 0 )) && [[ "$HTTP_CODE" == "200" ]]; then
+      fip=$(extract_field "$HTTP_BODY" "$FALLBACK_IP_FIELD")
+      if [[ -n "$fip" ]]; then
+        fcountry=$(extract_field "$HTTP_BODY" "$FALLBACK_COUNTRY_FIELD")
+        CATEGORY="ok"
+        MAIN_IP="$fip"
+        MAIN_COUNTRY="$fcountry"
+      fi
+    fi
+  fi
+
+  if [[ "$CATEGORY" == "ok" ]]; then
+    NODE_OK=1
+    NODE_IP="$MAIN_IP"
+    if [[ -n "$MAIN_COUNTRY" ]]; then
+      NODE_COUNTRY="$MAIN_COUNTRY"
+    else
+      NODE_COUNTRY="-"
+    fi
+    NODE_STATUS="$MAIN_IP"
+  else
+    NODE_OK=0
+    NODE_IP=""
+    NODE_COUNTRY="-"
+    NODE_STATUS="$STATUS_TEXT"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 延迟与上下行带宽
+# ---------------------------------------------------------------------------
+measure_latency() {
+  local proxy="$1" url out ec code elapsed ms saw_timeout=0
+  local -a urls
+
+  IFS=',' read -r -a urls <<< "$LATENCY_URLS"
+  for url in "${urls[@]}"; do
+    url="${url//[[:space:]]/}"
+    [[ -z "$url" ]] && continue
+    out=$("$CURL_BIN" -s -o /dev/null --connect-timeout 5 -m "$LATENCY_TIMEOUT" \
+      -x "$proxy" -w '%{http_code}|%{time_total}' "$url" 2>/dev/null)
+    ec=$?
+    code="${out%%|*}"
+    elapsed="${out#*|}"
+    if (( ec == 0 )) && [[ "$code" == "204" || "$code" == "200" ]]; then
+      ms=$(awk -v v="$elapsed" 'BEGIN { printf "%d", v * 1000 + 0.5 }')
+      printf '%sms\n' "$ms"
+      return 0
+    fi
+    if (( ec == 28 )); then
+      saw_timeout=1
+    fi
+  done
+
+  if (( saw_timeout == 1 )); then
+    printf '%s\n' '(超时)'
+  else
+    printf '%s\n' '-'
+  fi
+}
+
+measure_down() {
+  local proxy="$1" out ec code size total start speed mbps
+  out=$("$CURL_BIN" -s -o /dev/null --connect-timeout 5 -m "$TIMEOUT" -x "$proxy" \
+    -w '%{http_code}|%{size_download}|%{time_total}|%{time_starttransfer}|%{speed_download}' \
+    "$DOWN_URL" 2>/dev/null)
+  ec=$?
+  IFS='|' read -r code size total start speed <<< "$out"
+
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  [[ -n "$total" ]] || total=0
+  [[ -n "$start" ]] || start=0
+  [[ -n "$speed" ]] || speed=0
+
+  if [[ "$code" != "200" ]] || (( ec != 0 && ec != 28 )); then
+    printf '%s\n' '-'
+    return 0
+  fi
+
+  mbps=$(awk -v sz="$size" -v t="$total" -v st="$start" -v sp="$speed" 'BEGIN {
+    if (sz + 0 <= 0) exit
+    d = t - st
+    bps = (d > 0.05) ? sz / d : sp + 0
+    if (bps <= 0) exit
+    m = bps * 8 / 1000000
+    if (m < 1) printf "%.2f", m
+    else printf "%.1f", m
+  }')
+
+  if [[ -n "$mbps" ]]; then
+    printf '%s Mbps\n' "$mbps"
+  else
+    printf '%s\n' '-'
+  fi
+}
+
+measure_up() {
+  local proxy="$1" out ec code size total start speed mbps
+  out=$( {
+      dd if=/dev/zero bs=1M count=20 2>/dev/null | \
+        "$CURL_BIN" -s -o /dev/null -X POST -H "Expect:" --data-binary @- \
+          --connect-timeout 5 -m "$TIMEOUT" -x "$proxy" \
+          -w '%{http_code}|%{size_upload}|%{time_total}|%{time_starttransfer}|%{speed_upload}' \
+          "$UP_URL" 2>/dev/null
+      printf '__CURL_EXIT__%s' "${PIPESTATUS[1]}"
+    } )
+
+  if [[ "$out" != *__CURL_EXIT__* ]]; then
+    printf '%s\n' '-'
+    return 0
+  fi
+  ec="${out##*__CURL_EXIT__}"
+  out="${out%__CURL_EXIT__*}"
+
+  IFS='|' read -r code size total start speed <<< "$out"
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  [[ -n "$total" ]] || total=0
+  [[ -n "$speed" ]] || speed=0
+
+  if (( ec == 0 )); then
+    [[ "$code" == "200" ]] || { printf '%s\n' '-'; return 0; }
+  elif (( ec == 28 )); then
+    [[ "$code" == "200" || "$code" == "000" ]] || { printf '%s\n' '-'; return 0; }
+  else
+    printf '%s\n' '-'
+    return 0
+  fi
+
+  mbps=$(awk -v sz="$size" -v t="$total" -v sp="$speed" 'BEGIN {
+    if (sz + 0 <= 0) exit
+    bps = sp + 0
+    if (bps <= 0 && t + 0 > 0) bps = sz / t
+    if (bps <= 0) exit
+    m = bps * 8 / 1000000
+    if (m < 1) printf "%.2f", m
+    else printf "%.1f", m
+  }')
+
+  if [[ -n "$mbps" ]]; then
+    printf '%s Mbps\n' "$mbps"
+  else
+    printf '%s\n' '-'
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 中断处理
+# ---------------------------------------------------------------------------
+on_interrupt() {
+  trap - INT TERM
+  local pid
+  printf '\n'
+  for pid in $(jobs -p 2>/dev/null); do
+    kill "$pid" 2>/dev/null
+  done
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P $$ 2>/dev/null
+  fi
+  exit 130
+}
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+main() {
+  parse_args "$@"
+  build_targets "$TARGETS_SPEC"
+  init_json_parser
+  init_width_mode
+  trap 'on_interrupt' INT TERM
+
+  local ipaddr proxy delay down up
+
+  print_header
+
+  for ipaddr in "${TARGET_IPS[@]}"; do
+    proxy="${PROTO}://${ipaddr}:${PORT}"
+    query_node "$proxy"
+
+    if (( NODE_OK == 1 )); then
+      delay=$(measure_latency "$proxy")
+      down="-"
+      up="-"
+      if (( SKIP_SPEED == 0 )); then
+        down=$(measure_down "$proxy")
+        up=$(measure_up "$proxy")
+      fi
+      print_row "$proxy" "$NODE_IP" "$NODE_COUNTRY" "$delay" "$down" "$up"
+    else
+      print_row "$proxy" "$NODE_STATUS" "-" "-" "-" "-"
+    fi
+  done
 }
 
 main "$@"
